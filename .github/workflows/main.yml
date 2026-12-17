@@ -1,0 +1,167 @@
+"""Chat que troca de IA quando o limite grátis de uma acaba. Rode: python ia.py"""
+import base64
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# A ordem é a preferência: a primeira é usada até falhar.
+IAS = [
+    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+     "gemini-3.8-flash", os.getenv("GEMINI_API_KEY", "")),
+    ("GPT-OSS no Groq", "https://api.groq.com/openai/v1/chat/completions",
+     "openai/gpt-oss-120b", os.getenv("GROQ_API_KEY", "")),
+    ("OpenRouter", "https://openrouter.ai/api/v1/chat/completions",
+     "openrouter/free", os.getenv("OPENROUTER_API_KEY", "")),
+    ("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions",
+     "nvidia/nemotron-3-super-120b-a12b", os.getenv("NVIDIA_API_KEY", "")),
+    ("Z.AI", "https://api.z.ai/api/paas/v4/chat/completions",
+     "glm-4.7-flash", os.getenv("ZAI_API_KEY", "")),
+    ("Cohere", "https://api.cohere.ai/compatibility/v1/chat/completions",
+     "command-a-03-2025", os.getenv("COHERE_API_KEY", "")),
+]
+
+
+def perguntar(historico):
+    for nome, url, modelo, chave in IAS:
+        if not chave:
+            continue
+        pedido = urllib.request.Request(
+            url,
+            data=json.dumps({"model": modelo, "messages": historico}).encode(),
+            headers={"Authorization": f"Bearer {chave}",
+                     "Content-Type": "application/json",
+                     "User-Agent": "ia-rodizio/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(pedido, timeout=120) as resposta:
+                dados = json.load(resposta)
+            texto = dados["choices"][0]["message"]["content"]
+            if texto:
+                return nome, texto
+            print(f"[{nome} respondeu vazio, tentando a próxima]")
+        except urllib.error.HTTPError as erro:
+            print(f"[{nome} indisponível (erro {erro.code}), tentando a próxima]")
+        except (OSError, KeyError, IndexError, ValueError) as erro:
+            print(f"[{nome} falhou ({erro}), tentando a próxima]")
+    return None, None
+
+
+def gerar_foto(descricao):
+    conta = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+    chave = os.getenv("CLOUDFLARE_API_TOKEN", "")
+    if not (conta and chave):
+        print("Configure CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.")
+        return
+    pedido = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4/accounts/{conta}/ai/run/"
+        "@cf/black-forest-labs/flux-1-schnell",
+        data=json.dumps({"prompt": descricao}).encode(),
+        headers={"Authorization": f"Bearer {chave}",
+                 "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(pedido, timeout=120) as resposta:
+            imagem = base64.b64decode(json.load(resposta)["result"]["image"])
+        nome = f"foto_{int(time.time())}.jpg"
+        with open(nome, "wb") as arquivo:
+            arquivo.write(imagem)
+        print(f"Foto salva em {nome}")
+        return nome
+    except urllib.error.HTTPError as erro:
+        print(f"Não foi possível gerar a foto (erro {erro.code}).")
+    except (OSError, KeyError, ValueError) as erro:
+        print(f"Não foi possível gerar a foto ({erro}).")
+
+
+PAGINA = """<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rodízio IA</title><style>
+:root{color-scheme:light dark}
+body{margin:0;font-family:system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column}
+header{display:flex;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #8884}
+main{flex:1;overflow:auto;padding:16px;width:min(720px,100%);margin:auto;box-sizing:border-box}
+.m{white-space:pre-wrap;margin:0 0 16px;line-height:1.5;overflow-wrap:anywhere}
+.eu{margin-left:auto;background:#7c5cff;color:#fff;padding:10px 14px;border-radius:16px;width:fit-content;max-width:85%}
+img{max-width:100%;border-radius:12px}
+footer{display:flex;gap:8px;padding:12px;width:min(720px,100%);margin:auto;box-sizing:border-box}
+textarea{flex:1;font:inherit;padding:10px;border-radius:12px;resize:none}
+button{font:inherit;border-radius:12px;padding:8px 14px}
+</style>
+<header><b>Rodízio IA</b><button id="novo">Nova conversa</button></header>
+<main id="chat"></main>
+<footer><textarea id="t" rows="2" placeholder="Pergunte algo ou escreva foto: ..."></textarea>
+<button id="ok">Enviar</button></footer>
+<script>
+let h=[],versao=0;
+const chat=document.getElementById('chat'),t=document.getElementById('t'),ok=document.getElementById('ok');
+function add(texto,classe){const d=document.createElement('div');d.className='m '+(classe||'');
+d.textContent=texto;chat.append(d);chat.scrollTop=chat.scrollHeight;return d}
+async function enviar(){
+ const q=t.value.trim();if(!q||ok.disabled)return;
+ t.value='';ok.disabled=true;add(q,'eu');const r=add('Pensando…'),v=versao;
+ try{
+  const d=await(await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({pergunta:q,historico:h})})).json();
+  if(v!==versao)return;
+  if(d.foto){r.textContent='';const i=new Image();i.src=d.foto;r.append(i)}
+  else if(d.texto){r.textContent=d.ia+': '+d.texto;
+   h.push({role:'user',content:q},{role:'assistant',content:d.texto})}
+  else r.textContent=d.erro;
+ }catch(e){r.textContent='Erro ao falar com o programa.'}
+ finally{ok.disabled=false}
+}
+ok.onclick=enviar;
+t.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();enviar()}};
+document.getElementById('novo').onclick=()=>{h=[];versao++;chat.textContent=''};
+</script></html>"""
+
+
+class Servidor(BaseHTTPRequestHandler):
+    def responder(self, corpo, tipo, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def local(self):
+        hosts = ["127.0.0.1:8000", "localhost:8000"]
+        nome = os.getenv("CODESPACE_NAME")
+        dominio = os.getenv("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")
+        if nome and dominio:
+            hosts.append(f"{nome}-8000.{dominio}")
+        return self.headers.get("Host") in hosts
+
+    def do_GET(self):
+        if not self.local():
+            return self.send_error(403)
+        self.responder(PAGINA.encode(), "text/html; charset=utf-8")
+
+    def do_POST(self):
+        # Só aceita pedidos da própria tela, para outros sites não gastarem a cota.
+        if not self.local() or self.headers.get("Content-Type") != "application/json":
+            return self.send_error(403)
+        dados = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        pergunta = dados["pergunta"]
+        if pergunta.lower().startswith("foto:"):
+            arquivo = gerar_foto(pergunta[5:].strip())
+            if arquivo:
+                with open(arquivo, "rb") as f:
+                    saida = {"foto": "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()}
+            else:
+                saida = {"erro": "Não gerei a foto. Veja o motivo no terminal."}
+        else:
+            ia, texto = perguntar(
+                dados["historico"] + [{"role": "user", "content": pergunta}])
+            saida = ({"ia": ia, "texto": texto} if texto else
+                     {"erro": "Nenhuma IA respondeu. Confira as chaves e o terminal."})
+        self.responder(json.dumps(saida).encode(), "application/json")
+
+
+if __name__ == "__main__":
+    print("Abra http://127.0.0.1:8000")
+    HTTPServer(("127.0.0.1", 8000), Servidor).serve_forever()
+
